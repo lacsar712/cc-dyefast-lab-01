@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """染程只读联检（与 coldspan linkage / assay chain 语义正交）。"""
 from __future__ import annotations
+import sqlite3
 from typing import Any
-from db import connect
+from db import connect, now_iso
 
 def _one(sql: str, args: tuple[Any, ...]) -> dict[str, Any] | None:
     with connect() as conn:
@@ -241,6 +242,56 @@ def recipe_gate_for_pad(lot_no: str) -> dict[str, Any]:
     if r.get("status") != "定方":
         return {"ok": False, "reason": "配方仍为试配"}
     return {"ok": True, "reason": "", "recipe_no": r.get("recipe_no")}
+
+
+def cloth_gate_for_recipe(lot_no: str) -> dict[str, Any]:
+    """定方门：待点收坯布禁定方。
+
+    点收态（cloth_status）与配方态（recipe_status）拆成两个独立字段，
+    不得并成一行；灯只认 cloth_lot 正式点收态，不被配方册影子行带亮。
+    """
+    c = latest_cloth(lot_no)
+    cloth_status = str(c["status"]) if c else None
+    r = latest_recipe(lot_no)
+    recipe_status = str(r["status"]) if r else None
+    if not c:
+        return {
+            "ok": False, "reason": "坯布批号不存在",
+            "lot_no": lot_no, "cloth_status": None, "recipe_status": recipe_status,
+        }
+    if cloth_status != "已点收":
+        return {
+            "ok": False, "reason": "坯布仍待点收，禁止定方",
+            "lot_no": lot_no, "cloth_status": cloth_status, "recipe_status": recipe_status,
+        }
+    return {
+        "ok": True, "reason": "",
+        "lot_no": lot_no, "cloth_status": cloth_status, "recipe_status": recipe_status,
+    }
+
+
+def fix_lock_held(lot_no: str) -> bool:
+    """该坯布批指纹是否已登记定方占用锁。"""
+    with connect() as conn:
+        r = conn.execute(
+            "SELECT 1 FROM recipe_fix_lock WHERE lot_no=? LIMIT 1", (lot_no,)
+        ).fetchone()
+    return r is not None
+
+
+def acquire_fix_lock(conn: Any, lot_no: str, recipe_no: str, actor: str) -> None:
+    """在调用方事务内按坯布批指纹抢占用锁；同批重复定方直接拒回刷。
+
+    必须与配方 INSERT 处于同一连接/事务，依赖 PRIMARY KEY 唯一约束，
+    让并发两路在 SQLite 写锁上串行，恰一成一拒。
+    """
+    try:
+        conn.execute(
+            "INSERT INTO recipe_fix_lock(lot_no, recipe_no, actor, created_at) VALUES (?,?,?,?)",
+            (lot_no, recipe_no, actor, now_iso()),
+        )
+    except sqlite3.IntegrityError:
+        raise ValueError(f"坯布批 {lot_no} 定方占用锁已被占用，禁止同窗并写两份定方")
 
 
 def grade_gate_for_card(lot_no: str) -> dict[str, Any]:

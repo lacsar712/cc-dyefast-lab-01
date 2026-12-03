@@ -10,7 +10,11 @@ from pathlib import Path
 from typing import Any, Iterator
 
 DATA_DIR = Path(os.environ.get("DYEFAST_DATA", "/data"))
-DB_PATH = DATA_DIR / "dyefast.sqlite3"
+
+
+def _db_path() -> Path:
+    """惰性求值：每次连接按当前 DYEFAST_DATA 现算，便于测试隔离与切流改绑。"""
+    return Path(os.environ.get("DYEFAST_DATA", str(DATA_DIR))) / "dyefast.sqlite3"
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS cloth_lot (
@@ -114,6 +118,14 @@ CREATE TABLE IF NOT EXISTS audit_trail (
     actor TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+-- 染程切流账册：按坯布批指纹登记定方占用锁，一批只允许一条定方正式行。
+-- 待点收批的指纹不得写入此表（写口前置点收灯判定）。
+CREATE TABLE IF NOT EXISTS recipe_fix_lock (
+    lot_no TEXT PRIMARY KEY,
+    recipe_no TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 """
 
 BUSINESS_TABLES = (
@@ -125,16 +137,19 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 def ensure_db() -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(DB_PATH) as conn:
+    path = _db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(path) as conn:
         conn.executescript(SCHEMA_SQL)
         conn.commit()
 
 @contextmanager
 def connect() -> Iterator[sqlite3.Connection]:
     ensure_db()
-    conn = sqlite3.connect(DB_PATH)
+    # 并发争用下让写事务等待锁而不是立刻抛裸 SQLITE_BUSY
+    conn = sqlite3.connect(_db_path(), timeout=5.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000")
     try:
         yield conn
     finally:
@@ -169,7 +184,7 @@ def recent_audit(limit: int = 30) -> list[dict[str, Any]]:
 def health_snapshot() -> dict[str, Any]:
     return {
         "ok": True,
-        "db": str(DB_PATH),
+        "db": str(_db_path()),
         "counts": {t: count_table(t) for t in BUSINESS_TABLES},
         "hist": {t: table_status_histogram(t) for t in BUSINESS_TABLES},
         "chain": "cloth→recipe→pad→wash/rub/light→grade→card",

@@ -2,9 +2,16 @@
 """色牢度染厂台 · 染液配方（纺织印染主链，非冷链/坞检/矿样同骨）。"""
 from __future__ import annotations
 
+import sqlite3
 from typing import Any
 
 from db import audit, connect, now_iso
+from services import dye_gate
+
+
+def _gate_for_lot(lot_no: str) -> dict[str, Any]:
+    """定方门：待点收坯布禁定方（试配不在禁止范围）。"""
+    return dye_gate.cloth_gate_for_recipe(lot_no)
 
 
 def list_items(limit: int = 200) -> list[dict[str, Any]]:
@@ -33,6 +40,13 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     if data.get("status") in (None, ""):
         raise ValueError("status不能为空")
 
+    lot_no = str(data.get("lot_no"))
+    is_fix = data.get("status") == "定方"
+
+    # 切口只钉待点收禁定方：试配放行；定方必须先过点收灯
+    gate = _gate_for_lot(lot_no)
+    if is_fix and not gate["ok"]:
+        raise ValueError(gate["reason"] or "坯布仍待点收，禁止定方")
 
     data["created_at"] = now_iso()
     data["updated_at"] = now_iso()
@@ -42,11 +56,21 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     values = [data.get(c) for c in cols]
     ph = ", ".join("?" for _ in cols)
     with connect() as conn:
-        cur = conn.execute(
-            "INSERT INTO dye_recipe (" + ", ".join(cols) + ") VALUES (" + ph + ")",
-            values,
-        )
-        conn.commit()
+        try:
+            # 定方占用锁与配方写入同一事务：按坯布批指纹串行，禁同窗双成
+            if is_fix:
+                dye_gate.acquire_fix_lock(conn, lot_no, str(data.get("recipe_no")), data["actor"])
+            cur = conn.execute(
+                "INSERT INTO dye_recipe (" + ", ".join(cols) + ") VALUES (" + ph + ")",
+                values,
+            )
+            conn.commit()
+        except sqlite3.IntegrityError as exc:
+            conn.rollback()
+            msg = str(exc)
+            if "recipe_fix_lock" in msg or "UNIQUE" in msg:
+                raise ValueError(f"坯布批 {lot_no} 定方占用锁已被占用，禁止同窗并写两份定方")
+            raise
         item_id = int(cur.lastrowid)
     audit("dye_recipe", item_id, "create", "染液配方写入", actor)
     item = get_item(item_id)
@@ -63,17 +87,51 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     old = get_item(item_id)
     if not old:
         raise ValueError("记录不存在")
+
+    lot_no = str(old.get("lot_no"))
+    if status == "定方" and old.get("status") != "定方":
+        # 状态旁路同样钉待点收禁定方
+        gate = _gate_for_lot(lot_no)
+        if not gate["ok"]:
+            raise ValueError(gate["reason"] or "坯布仍待点收，禁止定方")
+
     with connect() as conn:
-        conn.execute(
-            "UPDATE dye_recipe SET status=?, updated_at=? WHERE id=?",
-            (status, now_iso(), item_id),
-        )
-        conn.commit()
+        try:
+            if status == "定方" and old.get("status") != "定方":
+                # 同一事务内抢批指纹占用锁，防两路状态口双成
+                dye_gate.acquire_fix_lock(conn, lot_no, str(old.get("recipe_no")), actor or "system")
+            conn.execute(
+                "UPDATE dye_recipe SET status=?, updated_at=? WHERE id=?",
+                (status, now_iso(), item_id),
+            )
+            conn.commit()
+        except sqlite3.IntegrityError:
+            conn.rollback()
+            raise ValueError(f"坯布批 {lot_no} 定方占用锁已被占用，禁止同窗并写两份定方")
     audit("dye_recipe", item_id, "status", transition_note("dye_recipe", str(old.get("status")), status), actor)
     item = get_item(item_id)
     if not item:
         raise ValueError("记录不存在")
     return item
+
+
+def get_item_detail(item_id: int) -> dict[str, Any]:
+    """配方详情：在正式行之外挂一枚定方门拒因芯片。
+
+    点收态与配方态分列（fix_gate.cloth_status / recipe_status），不并成一行。
+    """
+    item = get_item(item_id)
+    if not item:
+        raise ValueError("记录不存在")
+    gate = dye_gate.cloth_gate_for_recipe(str(item.get("lot_no")))
+    detail = dict(item)
+    detail["fix_gate"] = {
+        "ok": gate["ok"],
+        "reason": gate["reason"],
+        "cloth_status": gate["cloth_status"],
+        "recipe_status": gate["recipe_status"],
+    }
+    return detail
 
 
 def search_keyword(kw: str) -> list[dict[str, Any]]:
@@ -93,13 +151,23 @@ def summarize() -> dict[str, Any]:
     return {"title": "染液配方", "total": len(rows), "by_status": by}
 
 
+def pending_cloth_lots() -> list[dict[str, Any]]:
+    """定方前先标出待点收坯布（点收灯灭的批），供配方席前置警示。"""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT lot_no, fabric, status FROM cloth_lot WHERE status != '已点收' ORDER BY id"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
 def page_bundle() -> dict[str, Any]:
     return {
         "service": "recipe_svc.py",
         "title": "染液配方",
         "table": "dye_recipe",
         "summary": summarize(),
-        "note": "染液配方写口只服务本工序；下游可读须走 dye_gate 联读。",
+        "pending_cloth_lots": pending_cloth_lots(),
+        "note": "待点收坯布禁定方；染液配方写口只服务本工序；下游可读须走 dye_gate 联读。",
     }
 
 

@@ -19,6 +19,24 @@ def get_item(item_id: int) -> dict[str, Any] | None:
     return dict(r) if r else None
 
 
+def acceptance_status(lot_no: str) -> str | None:
+    """点收灯只读 cloth_lot 正式点收态；批号不存在返回 None。
+
+    只认本工序账册，配方册里即便被污染出待点收定方影子行，也带不亮这盏灯。
+    """
+    with connect() as conn:
+        r = conn.execute(
+            "SELECT status FROM cloth_lot WHERE lot_no=? ORDER BY id DESC LIMIT 1",
+            (lot_no,),
+        ).fetchone()
+    return str(r["status"]) if r else None
+
+
+def can_fix_recipe(lot_no: str) -> bool:
+    """可定方灯：仅当坯布已点收才亮。待点收/未知批一律灭。"""
+    return acceptance_status(lot_no) == "已点收"
+
+
 def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     data = dict(payload or {})
     data.setdefault("status", '待点收')
